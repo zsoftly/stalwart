@@ -41,8 +41,7 @@ jobs:
       # The binary embeds the minified copies, so stale copies would ship Stalwart's look.
       - name: Check embedded template copies are current
         run: |
-          resources/scripts/zsoftly_regenerate_templates.sh
-          git diff --exit-code -- resources/html-templates
+          resources/scripts/zsoftly_check_templates.sh
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1

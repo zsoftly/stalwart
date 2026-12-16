@@ -21,5 +21,4 @@ jobs:
 
       - name: Regenerate and compare
         run: |
-          resources/scripts/zsoftly_regenerate_templates.sh
-          git diff --exit-code -- resources/html-templates
+          resources/scripts/zsoftly_check_templates.sh
