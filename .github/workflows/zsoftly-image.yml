@@ -2,10 +2,11 @@
 # calendar email templates, web page style and email logo, open-source build.
 name: ZSoftly image
 
+# Branch pushes only: upstream's ci.yml runs its release on v*.*.* tags, so we never push tags.
 on:
   workflow_dispatch:
   push:
-    tags: ["v*-zsoftly.*"]
+    branches: ["zsoftly/v1.1.1"]
 
 permissions:
   contents: read
@@ -57,11 +58,7 @@ jobs:
 
       - name: Build and push
         run: |
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            output="type=image,name=$IMAGE:$GITHUB_REF_NAME,push=true"
-          else
-            output="type=image,name=$IMAGE,push-by-digest=true,push=true"
-          fi
+          output="type=image,name=$IMAGE:v1.1.1-zsoftly-${GITHUB_SHA::12},push=true"
           docker buildx build \
             --file Dockerfile.zsoftly \
             --platform linux/amd64 \
