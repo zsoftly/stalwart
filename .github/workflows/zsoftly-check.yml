@@ -1,0 +1,25 @@
+# Pull request check for ZSoftly's branch (CORP-543): the embedded template copies match their sources.
+name: ZSoftly check
+
+on:
+  pull_request:
+    branches: ["zsoftly/v1.1.1"]
+
+permissions:
+  contents: read
+
+jobs:
+  templates:
+    name: Embedded template copies are current
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Regenerate and compare
+        run: |
+          resources/scripts/zsoftly_regenerate_templates.sh
+          git diff --exit-code -- resources/html-templates
