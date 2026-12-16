@@ -606,3 +606,75 @@ a {
         animation: none !important;
     }
 }
+
+/* ZSoftly brand (CORP-543), built by tools/build-stalwart-calendar-brand.mjs in zsoftly/zs-media.
+   Later rules with the same selectors win, so Stalwart's own rules above stay untouched. */
+:root {
+    --background: #f4f5f8;
+    --foreground: #14161f;
+    --card: #ffffff;
+    --field: #ffffff;
+    --primary: #00198a;
+    --primary-hover: #001470;
+    --brand-text: #00198a;
+    --secondary: #f1f3f8;
+    --muted: #f1f3f8;
+    --muted-strong: #e6e9f1;
+    --muted-foreground: #4a5063;
+    --dim: #5d6478;
+    --highlight: #e8ecfb;
+    --highlight-strong: #d3dcf7;
+    --highlight-foreground: #00198a;
+    --border: rgb(20 22 31 / 0.09);
+    --input: rgb(20 22 31 / 0.16);
+    --ring: #00198a;
+    --shadow-c: rgb(20 22 31 / 0.18);
+    --shadow-primary: 0 8px 20px -12px rgb(0 25 138 / 0.6);
+}
+
+@media (prefers-color-scheme: dark) {
+    :root:not(.light) {
+        --primary: #4a66e0;
+    --primary-hover: #5b76ea;
+    --brand-text: #a9b8f5;
+    --highlight: #1a2142;
+    --highlight-strong: #222b55;
+    --highlight-foreground: #a9b8f5;
+    --ring: #a9b8f5;
+    --shadow-primary: 0 8px 20px -12px rgb(74 102 224 / 0.6);
+    }
+
+    :root:not(.light) .logo-wrap .zs-logo-light {
+        display: none;
+    }
+
+    :root:not(.light) .logo-wrap .zs-logo-dark {
+        display: block;
+    }
+}
+
+:root.dark {
+    --primary: #4a66e0;
+    --primary-hover: #5b76ea;
+    --brand-text: #a9b8f5;
+    --highlight: #1a2142;
+    --highlight-strong: #222b55;
+    --highlight-foreground: #a9b8f5;
+    --ring: #a9b8f5;
+    --shadow-primary: 0 8px 20px -12px rgb(74 102 224 / 0.6);
+}
+
+.logo-wrap .zs-logo-light,
+.logo-wrap .zs-logo-dark {
+    height: 1.75rem;
+    width: auto;
+}
+
+.logo-wrap .zs-logo-dark,
+:root.dark .logo-wrap .zs-logo-light {
+    display: none;
+}
+
+:root.dark .logo-wrap .zs-logo-dark {
+    display: block;
+}
