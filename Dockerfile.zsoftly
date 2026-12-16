@@ -1,6 +1,8 @@
 # ZSoftly build of Stalwart (CORP-543): upstream's Dockerfile with the base
-# images pinned by digest and the open-source (AGPL) feature set, which is
-# upstream's list without "enterprise". Built by .github/workflows/zsoftly-image.yml.
+# images pinned by digest and upstream's own feature list. Without "enterprise"
+# the binary refuses data stores created by the official image, so it stays;
+# with no licence the server runs as the open-source edition.
+# Built by .github/workflows/zsoftly-image.yml.
 FROM --platform=$BUILDPLATFORM docker.io/lukemathwalker/cargo-chef:0.1.78-rust-1.100.1-slim-trixie@sha256:3f738fc5769f300a57a09a4541475e0c65e1f0cdae1918ddc03e12723382fc66 AS chef
 WORKDIR /build
 
@@ -22,9 +24,9 @@ RUN export DEBIAN_FRONTEND=noninteractive && \
     g++-x86-64-linux-gnu binutils-x86-64-linux-gnu
 RUN rustup target add "$(cat /target.txt)"
 COPY --from=planner /recipe.json /recipe.json
-RUN RUSTFLAGS="$(cat /flags.txt)" cargo chef cook --target "$(cat /target.txt)" --release --no-default-features --features "sqlite postgres mysql rocks s3 redis keep azure nats" --recipe-path /recipe.json
+RUN RUSTFLAGS="$(cat /flags.txt)" cargo chef cook --target "$(cat /target.txt)" --release --no-default-features --features "sqlite postgres mysql rocks s3 redis keep azure nats enterprise" --recipe-path /recipe.json
 COPY . .
-RUN RUSTFLAGS="$(cat /flags.txt)" cargo build --target "$(cat /target.txt)" --release -p stalwart --no-default-features --features "sqlite postgres mysql rocks s3 redis keep azure nats"
+RUN RUSTFLAGS="$(cat /flags.txt)" cargo build --target "$(cat /target.txt)" --release -p stalwart --no-default-features --features "sqlite postgres mysql rocks s3 redis keep azure nats enterprise"
 RUN mv "/build/target/$(cat /target.txt)/release" "/output"
 
 FROM docker.io/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
