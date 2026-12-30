@@ -7,6 +7,7 @@
 use store::write::{Archive, ArchiveBytes};
 
 pub mod get;
+pub(crate) mod list_sender;
 pub mod set;
 
 #[derive(Default)]

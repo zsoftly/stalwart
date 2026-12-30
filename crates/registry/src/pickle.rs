@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use crate::types::EnumImpl;
+use crate::{
+    schema::structs::MailingList,
+    types::{EnumImpl, ObjectImpl},
+};
 use std::{borrow::Cow, collections::HashMap};
 use utils::map::vec_map::VecMap;
 
@@ -19,6 +22,27 @@ pub const MAX_BITMAP_FLAGS: u64 = 64;
 pub trait Pickle: Sized {
     fn pickle(&self, out: &mut Vec<u8>);
     fn unpickle(stream: &mut PickledStream<'_>) -> Option<Self>;
+}
+
+// Keep the generation outside the list block. Legacy readers stop at the
+// end of that block, and a legacy writer drops the generation on any edit.
+// Compress the whole record once, including the trailer.
+pub fn pickle_sender_list(list: &MailingList, generation: u128) -> Vec<u8> {
+    let mut out = vec![MailingList::VERSION];
+    list.pickle(&mut out);
+    out.extend_from_slice(b"MLS1");
+    out.extend_from_slice(&generation.to_be_bytes());
+    maybe_compress_pickle(out)
+}
+
+pub fn unpickle_sender_list(bytes: &[u8]) -> Option<(MailingList, u128)> {
+    let mut stream = PickledStream::new(bytes)?;
+    let list = MailingList::unpickle(&mut stream)?;
+    if stream.read_bytes(4)? != b"MLS1" {
+        return None;
+    }
+    let generation = u128::from_be_bytes(stream.read_array()?);
+    (stream.eof() && generation != 0).then_some((list, generation))
 }
 
 pub struct PickledStream<'x> {

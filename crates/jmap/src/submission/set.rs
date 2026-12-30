@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
+use crate::identity::list_sender;
 use common::{
     Server,
     config::smtp::queue::QueueName,
@@ -57,6 +58,7 @@ pub trait EmailSubmissionSet: Sync + Send {
     fn email_submission_set<'x>(
         &self,
         request: SetRequest<'x, email_submission::EmailSubmission>,
+        actor_id: u32,
         instance: &Arc<ServerInstance>,
         next_call: &mut Option<Call<RequestMethod<'x>>>,
     ) -> impl Future<Output = trc::Result<SetResponse<email_submission::EmailSubmission>>> + Send;
@@ -64,6 +66,7 @@ pub trait EmailSubmissionSet: Sync + Send {
     fn send_message(
         &self,
         account_id: u32,
+        actor_id: u32,
         response: &SetResponse<email_submission::EmailSubmission>,
         instance: &Arc<ServerInstance>,
         object: Value<'_, EmailSubmissionProperty, EmailSubmissionValue>,
@@ -76,6 +79,7 @@ impl EmailSubmissionSet for Server {
     async fn email_submission_set<'x>(
         &self,
         mut request: SetRequest<'x, email_submission::EmailSubmission>,
+        actor_id: u32,
         instance: &Arc<ServerInstance>,
         next_call: &mut Option<Call<RequestMethod<'x>>>,
     ) -> trc::Result<SetResponse<email_submission::EmailSubmission>> {
@@ -118,7 +122,7 @@ impl EmailSubmissionSet for Server {
             }
 
             match self
-                .send_message(account_id, &response, instance, object)
+                .send_message(account_id, actor_id, &response, instance, object)
                 .await?
             {
                 Ok(submission) => {
@@ -414,6 +418,7 @@ impl EmailSubmissionSet for Server {
     async fn send_message(
         &self,
         account_id: u32,
+        actor_id: u32,
         response: &SetResponse<email_submission::EmailSubmission>,
         instance: &Arc<ServerInstance>,
         object: Value<'_, EmailSubmissionProperty, EmailSubmissionValue>,
@@ -425,6 +430,8 @@ impl EmailSubmissionSet for Server {
             ..Default::default()
         };
         let mut mail_from: Option<MailFrom<Cow<'_, str>>> = None;
+        let mut canonical_identity = true;
+        let mut canonical_mail_from = true;
         let mut rcpt_to: Vec<RcptTo<Cow<'_, str>>> = Vec::new();
 
         for (property, mut value) in object.into_expanded_object() {
@@ -444,6 +451,8 @@ impl EmailSubmissionSet for Server {
                     Key::Property(EmailSubmissionProperty::IdentityId),
                     Value::Element(EmailSubmissionValue::Id(value)),
                 ) => {
+                    canonical_identity &=
+                        submission.identity_id == u32::MAX && value.prefix_id() == 0;
                     submission.identity_id = value.document_id();
                 }
                 (Key::Property(EmailSubmissionProperty::Envelope), Value::Object(value)) => {
@@ -451,7 +460,8 @@ impl EmailSubmissionSet for Server {
                         match (&property, value) {
                             (Key::Property(EmailSubmissionProperty::MailFrom), value) => {
                                 match parse_envelope_address(value) {
-                                    Ok((addr, params, smtp_params)) => {
+                                    Ok((addr, params, smtp_params, literal)) => {
+                                        canonical_mail_from &= mail_from.is_none() && literal;
                                         match Rfc5321Parser::new(
                                             &mut smtp_params
                                                 .as_ref()
@@ -487,7 +497,7 @@ impl EmailSubmissionSet for Server {
                             ) => {
                                 for addr in value {
                                     match parse_envelope_address(addr) {
-                                        Ok((addr, params, smtp_params)) => {
+                                        Ok((addr, params, smtp_params, _)) => {
                                             match Rfc5321Parser::new(
                                                 &mut smtp_params
                                                     .as_ref()
@@ -561,6 +571,7 @@ impl EmailSubmissionSet for Server {
         }
 
         // Fetch identity's mailFrom
+        let mut delegated = None;
         let identity_mail_from = if let Some(identity) = self
             .store()
             .get_value::<Archive<ArchiveBytes>>(ValueKey::archive(
@@ -575,6 +586,15 @@ impl EmailSubmissionSet for Server {
                 .caused_by(trc::location!())?
                 .email
                 .to_string()
+        } else if canonical_identity
+            && let Some(sender) =
+                list_sender::authorized(self, actor_id, account_id, Some(submission.identity_id))
+                    .await?
+                    .pop()
+        {
+            let address = sender.list_address.clone();
+            delegated = Some(sender);
+            address
         } else {
             return Ok(Err(SetError::invalid_properties()
                 .with_property(EmailSubmissionProperty::IdentityId)
@@ -693,26 +713,58 @@ impl EmailSubmissionSet for Server {
         let (raw_message, message_memory) = blob.into_parts();
         let message = stripped.unwrap_or(raw_message);
 
+        let mut account = self
+            .account_info(account_id)
+            .await
+            .caused_by(trc::location!())?;
+        if let Some(sender) = &delegated {
+            if !canonical_mail_from
+                || mail_from.address != sender.list_address
+                || !sender.permits_submission(
+                    account.name(),
+                    &submission.envelope.mail_from,
+                    &message,
+                )
+            {
+                return Ok(Err(SetError::new(SetErrorType::ForbiddenFrom)
+                    .with_description("Invalid list sender or message headers.")));
+            }
+            // This is a fresh, private NullIo session, never a login token or
+            // a cached account. Authorize only this single MAIL FROM command.
+            account.addresses.push(sender.list_address.clone());
+        } else if list_sender::enabled()
+            && !list_sender::ordinary_sender(account.addresses(), &mail_from.address, &message)
+        {
+            return Ok(Err(SetError::new(SetErrorType::ForbiddenFrom)
+                .with_description("Message sender is not an account address.")));
+        }
+
         // Begin local SMTP session
         let origin = MessageOrigin::Submission { account_id };
         let mut session = Session::<NullIo>::local(
             self.clone(),
             instance.clone(),
-            SessionData::local(
-                self.account_info(account_id)
-                    .await
-                    .caused_by(trc::location!())?,
-                None,
-                vec![],
-                vec![],
-                0,
-            ),
+            SessionData::local(account, None, vec![], vec![], 0),
         );
 
         // Spawn SMTP session to avoid overflowing the stack
         let handle = tokio::spawn(async move {
             // MAIL FROM
             let _ = session.handle_mail_from(mail_from).await;
+            if let Some(sender) = &delegated {
+                if let Some(account) = &mut session.data.authenticated_as {
+                    account.addresses.pop();
+                }
+                if session
+                    .data
+                    .mail_from
+                    .as_ref()
+                    .is_none_or(|from| from.address != sender.list_address)
+                {
+                    return Err(SetError::new(SetErrorType::ForbiddenMailFrom)
+                        .with_description("List envelope sender rejected."));
+                }
+            }
             if let Some(error) = session.has_failed() {
                 return Err(SetError::new(SetErrorType::ForbiddenMailFrom)
                     .with_description(format!("Server rejected MAIL-FROM: {}", error.trim())));
@@ -734,6 +786,12 @@ impl EmailSubmissionSet for Server {
 
             // DATA
             if has_success {
+                if let Some(sender) = &delegated
+                    && !matches!(sender.current(&session.server).await, Ok(true))
+                {
+                    return Err(SetError::new(SetErrorType::ForbiddenFrom)
+                        .with_description("List sender authorization is no longer valid."));
+                }
                 session.data.message = message;
                 session.data.message_memory = Some(message_memory);
                 let response = session.queue_message(origin).await;
@@ -804,14 +862,18 @@ fn parse_envelope_address(
         String,
         Option<VecMap<String, Option<String>>>,
         Option<String>,
+        bool,
     ),
     SetError<EmailSubmissionProperty>,
 > {
     if let Value::Object(mut envelope) = envelope {
-        if let Some(Value::Str(addr)) =
+        if let Some(Value::Str(raw)) =
             envelope.remove(&Key::Property(EmailSubmissionProperty::Email))
         {
-            if let Some(addr) = sanitize_email(&addr) {
+            if let Some(addr) = sanitize_email(&raw) {
+                // The usual parser normalizes case and whitespace. Delegated
+                // submissions require an exact literal envelope sender.
+                let literal = addr == raw;
                 if let Some(Value::Object(params)) =
                     envelope.remove(&Key::Property(EmailSubmissionProperty::Parameters))
                 {
@@ -836,14 +898,14 @@ fn parse_envelope_address(
                     }
                     params_text.push('\n');
 
-                    Ok((addr.to_string(), Some(params_list), Some(params_text)))
+                    Ok((addr, Some(params_list), Some(params_text), literal))
                 } else {
-                    Ok((addr.to_string(), None, None))
+                    Ok((addr, None, None, literal))
                 }
             } else {
                 Err(SetError::invalid_properties()
                     .with_property(EmailSubmissionProperty::Envelope)
-                    .with_description(format!("Invalid e-mail address {addr:?}.")))
+                    .with_description(format!("Invalid e-mail address {raw:?}.")))
             }
         } else {
             Err(SetError::invalid_properties()

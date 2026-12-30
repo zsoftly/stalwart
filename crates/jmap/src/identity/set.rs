@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use super::{StoredIdentities, get::IdentityGet};
+use super::{StoredIdentities, get::IdentityGet, list_sender};
+use crate::changes::state::StateManager;
 use common::{Server, storage::index::ObjectIndexBuilder};
 use email::identity::{EmailAddress, Identity};
 use jmap_proto::{
@@ -68,6 +69,7 @@ pub trait IdentitySet: Sync + Send {
     fn identity_set(
         &self,
         request: SetRequest<'_, identity::Identity>,
+        actor_id: u32,
     ) -> impl Future<Output = trc::Result<SetResponse<identity::Identity>>> + Send;
 }
 
@@ -75,9 +77,29 @@ impl IdentitySet for Server {
     async fn identity_set(
         &self,
         mut request: SetRequest<'_, identity::Identity>,
+        actor_id: u32,
     ) -> trc::Result<SetResponse<identity::Identity>> {
         let account_id = request.account_id.document_id();
         let mut response = SetResponse::from_request(&request, self.core.jmap.set_max_objects)?;
+        let senders = list_sender::authorized(self, actor_id, account_id, None).await?;
+        if !senders.is_empty()
+            || request
+                .if_in_state
+                .as_ref()
+                .is_some_and(list_sender::projected)
+        {
+            let stored = self.get_state(account_id, SyncCollection::Identity).await?;
+            let old = list_sender::state(stored, &senders);
+            if request
+                .if_in_state
+                .as_ref()
+                .is_some_and(|expected| *expected != old)
+            {
+                return Err(trc::JmapEvent::StateMismatch.into_err());
+            }
+            response.old_state = Some(old.clone());
+            response.new_state = Some(old);
+        }
         let will_destroy = response.collect_will_destroy(request.unwrap_destroy());
         let identities = if request.has_creates() || !will_destroy.is_empty() {
             self.identities(account_id).await?
@@ -264,9 +286,10 @@ impl IdentitySet for Server {
         if !batch.is_empty() {
             let assigned_ids = self.commit_batch(batch).await.caused_by(trc::location!())?;
 
-            response.new_state =
-                State::Exact(assigned_ids.last_change_id(account_id, SyncCollection::Identity))
-                    .into();
+            response.new_state = Some(list_sender::state(
+                State::Exact(assigned_ids.last_change_id(account_id, SyncCollection::Identity)),
+                &senders,
+            ));
 
             for (id, slot, omitted) in pending_creates {
                 response.created_with_properties(id, assigned_ids.slot(slot), omitted.server_set());

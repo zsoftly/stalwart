@@ -14,8 +14,9 @@ use crate::{
             Coverage, LogRead, MetadataChanges, PageChange, PartialProperties, UpdatedProperties,
             ViewerChange, ViewerChanges, fill_page, private_query,
         },
-        state::{JmapCacheState, max_state},
+        state::{JmapCacheState, StateManager, max_state},
     },
+    identity::list_sender,
     participant_identity::changes::ParticipantIdentityChanges,
 };
 use calcard::{jscalendar::JSCalendarProperty, jscontact::JSContactProperty};
@@ -248,6 +249,26 @@ impl ChangesLookup for Server {
             updated_properties: None,
         };
         let account_id = request.account_id.document_id();
+
+        if object == MethodObject::Identity {
+            let senders =
+                list_sender::authorized(self, list_sender::actor(access_token), account_id, None)
+                    .await?;
+            if !senders.is_empty() || list_sender::projected(&request.since_state) {
+                let stored = self.get_state(account_id, SyncCollection::Identity).await?;
+                response.new_state = list_sender::state(stored, &senders);
+                // A grant, membership or feature change cannot be replayed
+                // from the persistent identity log. Require a fresh Identity/get.
+                if response.new_state != request.since_state {
+                    return Err(trc::JmapEvent::CannotCalculateChanges.into_err());
+                }
+                return Ok(IntermediateChangesResponse {
+                    response,
+                    object,
+                    updated_properties: None,
+                });
+            }
+        }
 
         let object_metadata = metadata_type(object)
             .map(|metadata_type| ObjectMetadata::new(self, access_token, using, metadata_type));

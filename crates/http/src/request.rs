@@ -926,6 +926,13 @@ async fn handle_session<T: SessionStream>(inner: Arc<Inner>, session: SessionDat
                     let has_body = !req.body().is_end_stream();
 
                     let response = 'response: {
+                        let direct_loopback = HttpSessionData::verify_loopback(
+                            session.local_ip,
+                            session.remote_ip,
+                            !instance.proxy_networks.is_empty(),
+                            server.core.network.http.remote_ip_source,
+                            req.headers(),
+                        );
                         // Obtain remote IP
                         let remote_ip = match server
                             .core
@@ -1006,6 +1013,7 @@ async fn handle_session<T: SessionStream>(inner: Arc<Inner>, session: SessionDat
                                     local_ip: session.local_ip,
                                     local_port: session.local_port,
                                     remote_ip,
+                                    direct_loopback,
                                     remote_port: session.remote_port,
                                     is_tls,
                                     session_id: session.session_id,
