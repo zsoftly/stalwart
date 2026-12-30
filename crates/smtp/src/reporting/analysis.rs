@@ -19,9 +19,7 @@ use registry::{
     schema::structs::{ArfExternalReport, DmarcExternalReport, TlsExternalReport},
     types::datetime::UTCDateTime,
 };
-use smtp_report::{
-    arf::FeedbackReport, dmarc::AggregateReport, flate2::read::GzDecoder, tlsrpt::TlsReport, zip,
-};
+use smtp_report::{arf::FeedbackReport, dmarc::AggregateReport, tlsrpt::TlsReport, zip};
 use std::{
     borrow::Cow,
     io::{Cursor, Read},
@@ -36,6 +34,9 @@ use types::id::Id;
 // SPDX-SnippetEnd
 
 use crate::reporting::{inbound::LogReport, index::ExternalReportIndex};
+
+mod route;
+pub(crate) use route::{PendingReport, clean_aggregate, prepare_report};
 
 enum Compression {
     None,
@@ -127,6 +128,109 @@ impl<'x> ReportData<'x> {
         }
     }
 
+    // Archive and routing share one decode, parse and telemetry path. A report
+    // may still be archived even when it must reach the recipient's mailbox.
+    async fn parse_and_log(
+        self,
+        session_id: u64,
+        from: &str,
+        max_size: usize,
+        target: Option<&str>,
+    ) -> Option<(
+        Format<AggregateReport, TlsReport, FeedbackReport<'static>>,
+        bool,
+    )> {
+        let (data, single) = match self.decode(max_size, target.is_some()).await {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                trc::event!(
+                    IncomingReport(IncomingReportEvent::DecompressError),
+                    SpanId = session_id,
+                    From = CompactString::from(from),
+                    Reason = err.to_compact_string(),
+                    CausedBy = trc::location!()
+                );
+                return None;
+            }
+        };
+        let target = target.filter(|_| single);
+        match self.format {
+            Format::Dmarc(_) => match AggregateReport::parse_xml(&data) {
+                Ok(report) => {
+                    report.log();
+                    let eligible =
+                        target.is_some_and(|target| route::valid_dmarc(&report, &data, target));
+                    Some((Format::Dmarc(report), eligible))
+                }
+                Err(err) => {
+                    trc::event!(
+                        IncomingReport(IncomingReportEvent::DmarcParseFailed),
+                        SpanId = session_id,
+                        From = CompactString::from(from),
+                        Reason = err.to_compact_string(),
+                        CausedBy = trc::location!()
+                    );
+                    None
+                }
+            },
+            Format::Tls(_) => match TlsReport::parse_json(&data) {
+                Ok(report) => {
+                    report.log();
+                    let eligible =
+                        target.is_some_and(|target| route::valid_tls(&report, &data, target));
+                    Some((Format::Tls(report), eligible))
+                }
+                Err(err) => {
+                    trc::event!(
+                        IncomingReport(IncomingReportEvent::TlsRpcParseFailed),
+                        SpanId = session_id,
+                        From = CompactString::from(from),
+                        Reason = format_compact!("{err:?}"),
+                        CausedBy = trc::location!()
+                    );
+                    None
+                }
+            },
+            Format::Arf(_) => match FeedbackReport::parse_arf(&data) {
+                Ok(report) => {
+                    report.log();
+                    Some((Format::Arf(report.into_owned()), false))
+                }
+                Err(err) => {
+                    trc::event!(
+                        IncomingReport(IncomingReportEvent::ArfParseFailed),
+                        SpanId = session_id,
+                        From = CompactString::from(from),
+                        Reason = err.to_compact_string(),
+                        CausedBy = trc::location!()
+                    );
+                    None
+                }
+            },
+        }
+    }
+
+    async fn decode(
+        &self,
+        max_size: usize,
+        strict: bool,
+    ) -> std::io::Result<(Cow<'_, [u8]>, bool)> {
+        let (bytes, single) = match self.compression {
+            Compression::None if strict && self.data.len() > max_size => {
+                return Err(std::io::Error::other("Report exceeds size limit"));
+            }
+            Compression::None => return Ok((Cow::Borrowed(&self.data), true)),
+            Compression::Gzip => route::gzip(&self.data, max_size)?,
+            Compression::Zip => {
+                let data = self.data.to_vec();
+                tokio::task::spawn_blocking(move || read_zip(&data, max_size))
+                    .await
+                    .map_err(std::io::Error::other)??
+            }
+        };
+        Ok((Cow::Owned(bytes), single))
+    }
+
     fn extract(message: &'x Message<'x>) -> Vec<Self> {
         message.root().parts().filter_map(Self::from_part).collect()
     }
@@ -140,13 +244,28 @@ impl<'x> ReportData<'x> {
 }
 
 pub trait AnalyzeReport: Sync + Send {
-    fn analyze_report(&self, message: Message<'static>, session_id: u64);
+    fn analyze_report(&self, message: Message<'static>, session_id: u64) {
+        drop(self.analyze_and_store(message, session_id, None));
+    }
+
+    fn analyze_and_store(
+        &self,
+        message: Message<'static>,
+        session_id: u64,
+        target: Option<String>,
+    ) -> tokio::task::JoinHandle<bool>;
 }
 
 impl AnalyzeReport for Server {
-    fn analyze_report(&self, message: Message<'static>, session_id: u64) {
+    fn analyze_and_store(
+        &self,
+        message: Message<'static>,
+        session_id: u64,
+        target: Option<String>,
+    ) -> tokio::task::JoinHandle<bool> {
         let core = self.clone();
         tokio::spawn(async move {
+            let max_size = core.core.smtp.report.analysis.max_size;
             let from: String = message
                 .from()
                 .and_then(|a| a.last())
@@ -161,124 +280,14 @@ impl AnalyzeReport for Server {
             });
             let subject: String = message.subject().unwrap_or_default().into();
             let reports = ReportData::extract(&message);
-            let max_size = core.core.smtp.report.analysis.max_size;
+            let target = target.filter(|_| reports.len() == 1);
 
             for report in reports {
-                let data = match report.compression {
-                    Compression::None => report.data,
-                    Compression::Gzip => {
-                        match read_capped(GzDecoder::new(report.data.as_ref()), 0, max_size) {
-                            Ok(buf) => Cow::Owned(buf),
-                            Err(err) => {
-                                trc::event!(
-                                    IncomingReport(IncomingReportEvent::DecompressError),
-                                    SpanId = session_id,
-                                    From = CompactString::from(&from),
-                                    Reason = err.to_compact_string(),
-                                    CausedBy = trc::location!()
-                                );
-
-                                continue;
-                            }
-                        }
-                    }
-                    Compression::Zip => {
-                        let data = report.data.to_vec();
-                        let result = tokio::task::spawn_blocking(
-                            move || -> Result<Vec<u8>, std::io::Error> {
-                                let mut archive = zip::ZipArchive::new(Cursor::new(data))
-                                    .map_err(std::io::Error::other)?;
-                                if archive.is_empty() {
-                                    return Ok(Vec::new());
-                                }
-                                let mut file =
-                                    archive.by_index(0).map_err(std::io::Error::other)?;
-                                let size_hint = file.size();
-                                read_capped(&mut file, size_hint, max_size)
-                            },
-                        )
-                        .await;
-                        match result {
-                            Ok(Ok(buf)) => Cow::Owned(buf),
-                            Ok(Err(err)) => {
-                                trc::event!(
-                                    IncomingReport(IncomingReportEvent::DecompressError),
-                                    SpanId = session_id,
-                                    From = CompactString::from(&from),
-                                    Reason = err.to_compact_string(),
-                                    CausedBy = trc::location!()
-                                );
-                                continue;
-                            }
-                            Err(err) => {
-                                trc::event!(
-                                    IncomingReport(IncomingReportEvent::DecompressError),
-                                    SpanId = session_id,
-                                    From = CompactString::from(&from),
-                                    Reason = err.to_compact_string(),
-                                    CausedBy = trc::location!()
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                };
-
-                let report = match report.format {
-                    Format::Dmarc(_) => match AggregateReport::parse_xml(&data) {
-                        Ok(report) => {
-                            // Log
-                            report.log();
-                            Format::Dmarc(report)
-                        }
-                        Err(err) => {
-                            trc::event!(
-                                IncomingReport(IncomingReportEvent::DmarcParseFailed),
-                                SpanId = session_id,
-                                From = CompactString::from(&from),
-                                Reason = err.to_compact_string(),
-                                CausedBy = trc::location!()
-                            );
-
-                            continue;
-                        }
-                    },
-                    Format::Tls(_) => match TlsReport::parse_json(&data) {
-                        Ok(report) => {
-                            // Log
-                            report.log();
-                            Format::Tls(report)
-                        }
-                        Err(err) => {
-                            trc::event!(
-                                IncomingReport(IncomingReportEvent::TlsRpcParseFailed),
-                                SpanId = session_id,
-                                From = CompactString::from(&from),
-                                Reason = format_compact!("{err:?}"),
-                                CausedBy = trc::location!()
-                            );
-
-                            continue;
-                        }
-                    },
-                    Format::Arf(_) => match FeedbackReport::parse_arf(&data) {
-                        Ok(report) => {
-                            // Log
-                            report.log();
-                            Format::Arf(report.into_owned())
-                        }
-                        Err(err) => {
-                            trc::event!(
-                                IncomingReport(IncomingReportEvent::ArfParseFailed),
-                                SpanId = session_id,
-                                From = CompactString::from(&from),
-                                Reason = err.to_compact_string(),
-                                CausedBy = trc::location!()
-                            );
-
-                            continue;
-                        }
-                    },
+                let Some((report, may_suppress)) = report
+                    .parse_and_log(session_id, &from, max_size, target.as_deref())
+                    .await
+                else {
+                    continue;
                 };
 
                 // Store report
@@ -389,19 +398,28 @@ impl AnalyzeReport for Server {
                         }
                     }
 
-                    if let Err(err) = core.core.storage.data.write_batch(&mut batch).await
-                        && !err.is_assertion_failure()
+                    let stored =
+                        route::persist(&core.core.storage.data, &mut batch, session_id).await;
+                    if stored
+                        && may_suppress
+                        && let Some(target) = &target
                     {
-                        trc::error!(
-                            err.span_id(session_id)
-                                .caused_by(trc::location!())
-                                .details("Failed to write report")
-                        );
+                        return route::exact_mailbox(&core, target)
+                            .await
+                            .unwrap_or_else(|err| {
+                                trc::error!(
+                                    err.span_id(session_id)
+                                        .caused_by(trc::location!())
+                                        .details("Failed to verify report mailbox")
+                                );
+                                false
+                            });
                     }
                 }
-                return;
+                return false;
             }
-        });
+            false
+        })
     }
 }
 
@@ -437,6 +455,22 @@ async fn tenant_ids(server: &Server, domains: AHashSet<&str>) -> Option<Id> {
     }
 }
 // SPDX-SnippetEnd
+
+fn read_zip(data: &[u8], max_size: usize) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(data)).map_err(std::io::Error::other)?;
+    let single = archive.len() == 1
+        && !archive.has_duplicate_names()
+        && archive.offset() == 0
+        && archive.comment().is_empty()
+        && route::zip_ends_at_eof(data, archive.central_directory_start());
+    if archive.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let mut file = archive.by_index(0).map_err(std::io::Error::other)?;
+    let single = single && file.is_file() && file.header_start() == 0 && file.comment().is_empty();
+    let size_hint = file.size();
+    Ok((read_capped(&mut file, size_hint, max_size)?, single))
+}
 
 fn read_capped(
     reader: impl Read,

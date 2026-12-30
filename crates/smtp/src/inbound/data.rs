@@ -15,7 +15,9 @@ use crate::{
         rcpt_spam_flag,
         spool::{QueueOutcome, QueueParams},
     },
-    reporting::analysis::{AnalyzeReport, ReportData},
+    reporting::analysis::{
+        AnalyzeReport, PendingReport, ReportData, clean_aggregate, prepare_report,
+    },
     scripts::ScriptResult,
 };
 use common::{
@@ -444,6 +446,7 @@ impl<T: SessionStream> Session<T> {
 
         // Verify DMARC
         let is_report = !self.is_authenticated() && self.is_report();
+        let mut aligned_report = false;
         let (dmarc_result, dmarc_policy) = if dmarc.verify() {
             {
                 let synthetic_spf;
@@ -497,6 +500,7 @@ impl<T: SessionStream> Session<T> {
 
                 let dmarc_result = dmarc_output.result();
                 let pass = dmarc_result == DmarcResult::Pass;
+                aligned_report = pass && matches!(dmarc_output.dkim_result(), DmarcResult::Pass);
                 let strict = dmarc.is_strict();
                 let is_temp_fail = matches!(dmarc_result, DmarcResult::TempError(_));
                 let rejected = strict
@@ -549,19 +553,28 @@ impl<T: SessionStream> Session<T> {
             (None, None)
         };
 
-        // Analyze reports
+        // Analyze the original message even if a later filter rejects or discards it.
+        let mut pending_report = None;
         if is_report && ReportData::is_present(&parsed_message) {
-            if !rc.analysis.forward {
-                self.data
-                    .rcpt_to
-                    .retain(|rcpt| !rc.analysis.is_report_address(rcpt.orig_address()));
-            }
+            let report_target = prepare_report(
+                &rc.analysis,
+                &mut self.data,
+                &parsed_message,
+                origin == MessageOrigin::Client && aligned_report,
+            );
 
             if self.data.rcpt_to.is_empty() {
                 self.server
                     .analyze_report(parsed_message.into_owned(), self.data.session_id);
                 self.data.messages_sent += 1;
                 return (b"250 2.0.0 Message queued for delivery.\r\n"[..]).into();
+            } else if let Some(target) = report_target {
+                pending_report = Some(PendingReport::start(
+                    &self.server,
+                    parsed_message.clone().into_owned(),
+                    self.data.session_id,
+                    target,
+                ));
             } else {
                 self.server
                     .analyze_report(parsed_message.clone().into_owned(), self.data.session_id);
@@ -584,6 +597,7 @@ impl<T: SessionStream> Session<T> {
         if let Some(spf_output) = &self.data.spf_mail_from
             && self.eval_if(&dc.add_received_spf).await.unwrap_or(true)
         {
+            let mail_from = self.data.mail_from.as_ref().unwrap();
             ReceivedSpf::new(
                 spf_output,
                 &SpfParameters::mail_from(
@@ -599,6 +613,7 @@ impl<T: SessionStream> Session<T> {
         // Run SPAM filter
         let mut train_spam = None;
         let mut spam_result = None;
+        let mut clean_report = false;
         if self.server.core.spam.enabled && self.eval_if(&dc.spam_filter).await.unwrap_or(true) {
             match self
                 .spam_classify(
@@ -621,6 +636,7 @@ impl<T: SessionStream> Session<T> {
                         )
                     });
                     let scores = &self.server.core.spam.scores;
+                    clean_report = clean_aggregate(aligned_report, &score, scores.spam_threshold);
                     spam_result = Some((score.score, scores.spam_percentage(score.score)));
 
                     // Add scores for local recipients
@@ -693,6 +709,7 @@ impl<T: SessionStream> Session<T> {
         };
 
         // Apply modifications
+        clean_report &= modifications.is_empty();
         let needs_arrival_envelope = has_dkim2_fields && dkim2_output.is_none();
         let mut arrival_envelope = None;
         if needs_arrival_envelope
@@ -808,6 +825,8 @@ impl<T: SessionStream> Session<T> {
             };
 
             // Apply modifications
+            clean_report &=
+                modifications.is_empty() && !sieve_redirected && edited_message.is_none();
             for modification in modifications {
                 match modification {
                     ScriptModification::AddHeader { name, value } => {
@@ -829,6 +848,13 @@ impl<T: SessionStream> Session<T> {
                     }
                 }
             }
+        }
+
+        if let Some(report) = pending_report
+            && report.can_suppress(&self.data, clean_report).await
+        {
+            self.data.messages_sent += 1;
+            return (b"250 2.0.0 Message queued for delivery.\r\n"[..]).into();
         }
 
         // Build message

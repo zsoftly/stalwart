@@ -35,6 +35,7 @@ pub struct ReportConfig {
 #[derive(Clone)]
 pub struct ReportAnalysis {
     pub addresses: Vec<AddressMatch>,
+    pub aggregate_postmaster: Option<String>,
     pub forward: bool,
     pub store: Option<Duration>,
     pub max_size: usize,
@@ -92,6 +93,7 @@ impl ReportConfig {
             ),
             domain: report.outbound_report_domain,
             analysis: ReportAnalysis {
+                aggregate_postmaster: std::env::var("STALWART_AGGREGATE_POSTMASTER").ok(),
                 addresses: report
                     .inbound_report_addresses
                     .iter()

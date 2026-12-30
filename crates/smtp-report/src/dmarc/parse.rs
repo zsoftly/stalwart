@@ -21,6 +21,7 @@ use flate2::read::GzDecoder;
 use mail_auth::dmarc::{Alignment, Policy};
 use mail_parser::{MessageParser, PartKind};
 use quick_xml::XmlVersion;
+use quick_xml::events::attributes::Attributes;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader;
 use std::borrow::Cow;
@@ -169,6 +170,66 @@ impl AggregateReport {
         Self::parse_xml_document(report).map_err(ReportError::Parse)
     }
 
+    /// The archive parser tolerates unknown fields and repeated scalars. Routing
+    /// requires one unambiguous document with text only in scalar fields.
+    pub fn is_single_document(report: &[u8]) -> bool {
+        let mut reader = Reader::from_reader(report);
+        reader.config_mut().trim_text(true);
+        reader.config_mut().expand_empty_elements = true;
+        let mut stack = vec![RoutingElement::new("", "document")];
+        let mut declaration = false;
+        loop {
+            let Some(parent) = stack.last_mut() else {
+                return false;
+            };
+            match reader.read_event() {
+                Ok(Event::Start(tag)) => {
+                    if !tag.attributes().all(|attr| {
+                        attr.is_ok_and(|attr| {
+                            parent.name == "document"
+                                && attr.key.as_ref() == "xmlns"
+                                && attr.value == "urn:ietf:params:xml:ns:dmarc-2.0"
+                        })
+                    }) {
+                        return false;
+                    }
+                    let Some(child) = parent.child(tag.name().as_ref()) else {
+                        return false;
+                    };
+                    stack.push(child);
+                }
+                Ok(Event::End(_)) if parent.complete() => {
+                    stack.pop();
+                }
+                Ok(Event::Decl(decl))
+                    if !declaration && parent.name == "document" && parent.seen == 0 =>
+                {
+                    if !decl.version().is_ok_and(|v| v == "1.0")
+                        || !Attributes::new(decl.as_ref(), 3).all(|attr| {
+                            attr.is_ok_and(|a| match a.key.as_ref() {
+                                "version" => a.value == "1.0",
+                                "encoding" => a.value.eq_ignore_ascii_case("utf-8"),
+                                "standalone" => matches!(a.value.as_ref(), "yes" | "no"),
+                                _ => false,
+                            })
+                        })
+                    {
+                        return false;
+                    }
+                    declaration = true;
+                }
+                Ok(Event::Text(text)) if parent.is_scalar() && parent.seen == 0 => {
+                    if !parent.valid_scalar(text.as_ref()) {
+                        return false;
+                    }
+                    parent.seen = 1;
+                }
+                Ok(Event::Eof) => return parent.name == "document" && parent.seen == 1,
+                _ => return false,
+            }
+        }
+    }
+
     fn parse_xml_document(report: &[u8]) -> Result<Self, String> {
         let mut version = None;
         let mut report_metadata = None;
@@ -224,6 +285,129 @@ impl AggregateReport {
             records,
             extensions,
         })
+    }
+}
+
+// A closed set of child names bounds both the nesting depth and per-element
+// state. A scalar has no children. DKIM and SPF are containers only in auth_results.
+struct RoutingElement {
+    parent: &'static str,
+    name: &'static str,
+    required: &'static [&'static str],
+    optional: &'static [&'static str],
+    seen: u32,
+}
+
+impl RoutingElement {
+    fn new(parent: &'static str, name: &'static str) -> Self {
+        type Names = &'static [&'static str];
+        let (required, optional): (Names, Names) = match name {
+            "document" => (&["feedback"], &[]),
+            "feedback" => (
+                &["report_metadata", "policy_published", "record"],
+                &["version"],
+            ),
+            "report_metadata" => (
+                &["org_name", "email", "report_id", "date_range"],
+                &["extra_contact_info", "error", "generator"],
+            ),
+            "date_range" => (&["begin", "end"], &[]),
+            "policy_published" => (
+                &["domain", "p"],
+                &[
+                    "version_published",
+                    "adkim",
+                    "aspf",
+                    "sp",
+                    "np",
+                    "discovery_method",
+                    "testing",
+                    "fo",
+                ],
+            ),
+            "record" => (&["row", "identifiers", "auth_results"], &[]),
+            "row" => (&["source_ip", "count", "policy_evaluated"], &[]),
+            "policy_evaluated" => (&["disposition", "dkim", "spf"], &["reason"]),
+            "reason" => (&["type"], &["comment"]),
+            "identifiers" => (&["envelope_from", "header_from"], &["envelope_to"]),
+            "auth_results" => (&[], &["dkim", "spf"]),
+            "dkim" if parent == "auth_results" => {
+                (&["domain", "selector", "result"], &["human_result"])
+            }
+            "spf" if parent == "auth_results" => {
+                (&["domain", "result"], &["scope", "human_result"])
+            }
+            _ => (&[], &[]),
+        };
+        Self {
+            parent,
+            name,
+            required,
+            optional,
+            seen: 0,
+        }
+    }
+
+    fn is_scalar(&self) -> bool {
+        self.required.is_empty() && self.optional.is_empty()
+    }
+
+    fn complete(&self) -> bool {
+        // Each required child occupies one low bit. A scalar needs text and
+        // auth_results needs at least one complete DKIM or SPF entry.
+        let mask = (1 << self.required.len()) - 1;
+        self.seen != 0 && self.seen & mask == mask
+    }
+
+    // The archive accepts unfamiliar values by replacing them with defaults.
+    // Preserve mailbox delivery whenever a supplied value would be lost.
+    fn valid_scalar(&self, value: &str) -> bool {
+        match self.name {
+            "version" | "version_published" => matches!(value, "1" | "1.0"),
+            "adkim" | "aspf" => matches!(value, "r" | "s"),
+            "p" | "sp" | "np" => parse_policy(value) != Policy::Unspecified,
+            "discovery_method" => matches!(value, "psl" | "treewalk"),
+            "testing" => matches!(value, "y" | "n"),
+            "fo" => value
+                .split(':')
+                .all(|token| matches!(token, "0" | "1" | "d" | "s")),
+            "scope" => matches!(value, "helo" | "mfrom"),
+            "type" => {
+                value == "other"
+                    || value
+                        .parse::<PolicyOverride>()
+                        .is_ok_and(|p| p != PolicyOverride::Other)
+            }
+            "result" if self.parent == "dkim" => {
+                value == "none"
+                    || value
+                        .parse::<DkimStatus>()
+                        .is_ok_and(|p| p != DkimStatus::None)
+            }
+            "result" if self.parent == "spf" => {
+                value == "none"
+                    || value
+                        .parse::<SpfStatus>()
+                        .is_ok_and(|p| p != SpfStatus::None)
+            }
+            _ => true,
+        }
+    }
+
+    fn child(&mut self, name: &str) -> Option<Self> {
+        let (index, child) = self
+            .required
+            .iter()
+            .chain(self.optional)
+            .copied()
+            .enumerate()
+            .find(|(_, child)| *child == name)?;
+        let repeated = matches!(name, "record" | "error" | "reason") || self.name == "auth_results";
+        if !repeated && self.seen & (1 << index) != 0 {
+            return None;
+        }
+        self.seen |= 1 << index;
+        Some(Self::new(self.name, child))
     }
 }
 
