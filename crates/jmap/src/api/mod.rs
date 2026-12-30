@@ -12,10 +12,12 @@ use http_proto::{HttpResponse, JsonResponse, ToHttpResponse};
 use hyper::StatusCode;
 use jmap_proto::{
     error::request::{RateLimitPolicy, RateLimitUnit, RequestError, RequestLimitError},
-    request::capability::Session,
-    response::{Response, status::PushObject},
+    request::{capability::Session, method::MethodObject},
+    response::{GetResponseMethod, Response, ResponseMethod, status::PushObject},
     types::state::State,
 };
+use jmap_tools::Key;
+use registry::schema::prelude::{ObjectType, Property};
 use store::write::unavailable_retry_after;
 use types::{id::Id, type_state::DataType};
 use utils::map::vec_map::VecMap;
@@ -44,6 +46,12 @@ pub trait ToJmapHttpResponse {
 impl ToJmapHttpResponse for Response<'_> {
     fn into_http_response(self) -> HttpResponse {
         match self.to_json() {
+            // The HTTP trace records text bodies. Preserve the JSON wire format
+            // but keep provisioning metadata out of response logs and caches.
+            Ok(body) if contains_list_generation(&self) => HttpResponse::new(StatusCode::OK)
+                .with_content_type("application/json; charset=utf-8")
+                .with_no_store()
+                .with_binary_body(body),
             Ok(body) => HttpResponse::new(StatusCode::OK)
                 .with_content_type("application/json; charset=utf-8")
                 .with_text_body(body),
@@ -58,6 +66,14 @@ impl ToJmapHttpResponse for Response<'_> {
             }
         }
     }
+}
+
+fn contains_list_generation(response: &Response<'_>) -> bool {
+    response.method_responses.iter().any(|call| {
+        call.name.obj == MethodObject::Registry(ObjectType::MailingList)
+            && matches!(&call.method, ResponseMethod::Get(GetResponseMethod::Registry(get))
+                if get.list.iter().any(|value| value.as_object_and_get(&Key::Property(Property::Generation)).is_some()))
+    })
 }
 
 impl ToJmapHttpResponse for Session {

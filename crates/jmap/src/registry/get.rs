@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
+use crate::identity::list_sender;
 use crate::registry::{
     EnterpriseRegistry,
     mapping::{
@@ -18,7 +19,7 @@ use jmap_proto::{
     method::get::{GetRequest, GetResponse},
     object::registry::Registry,
 };
-use jmap_tools::Key;
+use jmap_tools::{Key, Map};
 use registry::{
     jmap::{IntoValue, JmapValue, RegistryValue, ValueOptions},
     schema::{
@@ -45,6 +46,7 @@ pub trait RegistryGet: Sync + Send {
         object_type: ObjectType,
         request: GetRequest<Registry>,
         access_token: &AccessToken,
+        local_single_call: bool,
     ) -> impl Future<Output = trc::Result<GetResponse<Registry>>> + Send;
 }
 
@@ -54,6 +56,7 @@ impl RegistryGet for Server {
         object_type: ObjectType,
         mut request: GetRequest<Registry>,
         access_token: &AccessToken,
+        local_single_call: bool,
     ) -> trc::Result<GetResponse<Registry>> {
         // Initial assertions
         if self.registry().is_bootstrap_mode() && !matches!(object_type, ObjectType::Bootstrap) {
@@ -112,6 +115,31 @@ impl RegistryGet for Server {
         };
         if has_properties {
             get.properties.insert(Property::Id);
+        }
+
+        if object_type == ObjectType::MailingList
+            && get.properties.contains(&Property::Generation)
+            && list_sender::enabled()
+        {
+            let Some([id]) = get.ids.as_deref() else {
+                return Err(trc::JmapEvent::Forbidden.into_err());
+            };
+            let id = *id;
+            if !local_single_call
+                || request.account_id != Id::from(access_token.account_id())
+                || !get.response.not_found.is_empty()
+                || get.properties.len() != 2
+            {
+                return Err(trc::JmapEvent::Forbidden.into_err());
+            }
+            if let Some(generation) = list_sender::generation(self, access_token, id).await? {
+                let mut result = Map::with_capacity(2);
+                result.insert_unchecked(Property::Generation, JmapValue::Str(generation.into()));
+                get.insert(id, JmapValue::Object(result));
+            } else {
+                get.not_found(id);
+            }
+            return Ok(get.into_response());
         }
 
         match object_type {

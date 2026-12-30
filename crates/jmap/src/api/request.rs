@@ -27,7 +27,7 @@ use crate::{
         query::EmailQuery, set::EmailSet, snippet::EmailSearchSnippet,
     },
     file::{copy::FileNodeCopy, get::FileNodeGet, query::FileNodeQuery, set::FileNodeSet},
-    identity::{get::IdentityGet, set::IdentitySet},
+    identity::{get::IdentityGet, list_sender, set::IdentitySet},
     mailbox::{get::MailboxGet, query::MailboxQuery, set::MailboxSet},
     participant_identity::{get::ParticipantIdentityGet, set::ParticipantIdentitySet},
     principal::{availability::PrincipalGetAvailability, get::PrincipalGet, query::PrincipalQuery},
@@ -83,6 +83,7 @@ pub trait RequestHandler: Sync + Send {
         next_call: &mut Option<Call<RequestMethod<'x>>>,
         session: &HttpSessionData,
         using: CapabilityIds,
+        local_single_call: bool,
         reservation: &mut MemoryReservation,
     ) -> impl Future<Output = trc::Result<ResponseMethod<'x>>> + Send;
 }
@@ -96,6 +97,8 @@ impl RequestHandler for Server {
         reservation: &mut MemoryReservation,
     ) -> Response<'x> {
         let add_created_ids = request.created_ids.is_some();
+        // A provisioning result must never feed another JMAP method.
+        let local_single_call = request.method_calls.len() == 1 && session.direct_loopback;
         let using = request.using;
         let mut response = Response::new(
             access_token.state(),
@@ -143,6 +146,7 @@ impl RequestHandler for Server {
                         &mut next_call,
                         session,
                         using,
+                        local_single_call,
                         reservation,
                     )
                     .await
@@ -271,6 +275,7 @@ impl RequestHandler for Server {
         next_call: &mut Option<Call<RequestMethod<'x>>>,
         session: &HttpSessionData,
         using: CapabilityIds,
+        local_single_call: bool,
         reservation: &mut MemoryReservation,
     ) -> trc::Result<ResponseMethod<'x>> {
         let op_start = Instant::now();
@@ -305,7 +310,9 @@ impl RequestHandler for Server {
                     resolve_account_id(&mut req.account_id, method_name.obj, access_token)?;
                     access_token.assert_is_member(req.account_id)?;
 
-                    self.identity_get(*req).await?.into()
+                    self.identity_get(*req, list_sender::actor(access_token))
+                        .await?
+                        .into()
                 }
                 GetRequestMethod::EmailSubmission(mut req) => {
                     resolve_account_id(&mut req.account_id, method_name.obj, access_token)?;
@@ -415,9 +422,14 @@ impl RequestHandler for Server {
                     resolve_account_id(&mut req.account_id, method_name.obj, access_token)?;
                     access_token.assert_is_member(req.account_id)?;
 
-                    self.registry_get(method_name.obj.unwrap_registry(), *req, access_token)
-                        .await?
-                        .into()
+                    self.registry_get(
+                        method_name.obj.unwrap_registry(),
+                        *req,
+                        access_token,
+                        local_single_call,
+                    )
+                    .await?
+                    .into()
                 }
             },
             RequestMethod::Query(req) => match req {
@@ -537,15 +549,22 @@ impl RequestHandler for Server {
                     resolve_account_id(&mut req.account_id, method_name.obj, access_token)?;
                     access_token.assert_is_member(req.account_id)?;
 
-                    self.identity_set(*req).await?.into()
+                    self.identity_set(*req, list_sender::actor(access_token))
+                        .await?
+                        .into()
                 }
                 SetRequestMethod::EmailSubmission(mut req) => {
                     resolve_account_id(&mut req.account_id, method_name.obj, access_token)?;
                     access_token.assert_is_member(req.account_id)?;
 
-                    self.email_submission_set(*req, &session.instance, next_call)
-                        .await?
-                        .into()
+                    self.email_submission_set(
+                        *req,
+                        list_sender::actor(access_token),
+                        &session.instance,
+                        next_call,
+                    )
+                    .await?
+                    .into()
                 }
                 SetRequestMethod::PushSubscription(mut req) => {
                     resolve_account_id(&mut req.account_id, method_name.obj, access_token)?;

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use super::StoredIdentities;
+use super::{StoredIdentities, list_sender};
 use crate::changes::state::StateManager;
 use common::{Server, storage::index::ObjectIndexBuilder};
 use email::identity::{ArchivedEmailAddress, Identity};
@@ -30,6 +30,7 @@ pub trait IdentityGet: Sync + Send {
     fn identity_get(
         &self,
         request: GetRequest<identity::Identity>,
+        actor_id: u32,
     ) -> impl Future<Output = trc::Result<GetResponse<identity::Identity>>> + Send;
 
     fn identity_get_or_create(
@@ -47,6 +48,7 @@ impl IdentityGet for Server {
     async fn identity_get(
         &self,
         mut request: GetRequest<identity::Identity>,
+        actor_id: u32,
     ) -> trc::Result<GetResponse<identity::Identity>> {
         let (ids, not_found_ids) = request.unwrap_ids(self.core.jmap.get_max_objects)?;
         let properties = request.unwrap_properties(&[
@@ -61,25 +63,57 @@ impl IdentityGet for Server {
         ]);
         let account_id = request.account_id.document_id();
         let identities = self.identity_get_or_create(account_id).await?;
+        let mut senders = list_sender::authorized(self, actor_id, account_id, None).await?;
+        senders.retain(|sender| identities.get(sender.identity_id()).is_none());
         let ids = if let Some(ids) = ids {
             ids
         } else {
             all_ids(
-                identities.iter().map(|(document_id, _)| document_id.into()),
+                identities
+                    .iter()
+                    .map(|(document_id, _)| document_id.into())
+                    .chain(senders.iter().map(|sender| sender.identity_id().into())),
                 self.core.jmap.get_max_objects,
             )?
         };
         let mut response = GetResponse {
             account_id: request.account_id.into(),
-            state: self
-                .get_state(account_id, SyncCollection::Identity)
-                .await?
-                .into(),
+            state: Some(list_sender::state(
+                self.get_state(account_id, SyncCollection::Identity).await?,
+                &senders,
+            )),
             list: Vec::with_capacity(ids.len()),
             not_found: not_found_ids,
         };
 
         for id in ids {
+            if let Some(sender) = senders
+                .iter()
+                .find(|s| id.id() == u64::from(s.identity_id()))
+            {
+                let mut result = Map::with_capacity(properties.len());
+                for property in &properties {
+                    let value = match property {
+                        IdentityProperty::Id => Value::Element(IdentityValue::Id(id)),
+                        IdentityProperty::MayDelete => Value::Bool(false),
+                        IdentityProperty::Email => sender.list_address.clone().into(),
+                        IdentityProperty::Name => sender
+                            .list_address
+                            .split('@')
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned()
+                            .into(),
+                        IdentityProperty::TextSignature | IdentityProperty::HtmlSignature => {
+                            String::new().into()
+                        }
+                        _ => Value::Null,
+                    };
+                    result.insert_unchecked(property.clone(), value);
+                }
+                response.list.push(result.into());
+                continue;
+            }
             // Obtain the identity object
             let Some(identity) = identities.get(id.document_id()) else {
                 response.push_not_found(id);

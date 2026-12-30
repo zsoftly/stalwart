@@ -36,6 +36,14 @@ use registry::schema::prelude::OBJ_FILTER_TENANT;
 
 const MAX_OBJECT_PAYLOAD_SIZE: usize = 200_000;
 
+pub const LIST_SENDERS_FILE: &str = "/run/stalwart-list-senders/grants.json";
+
+pub fn list_senders_enabled() -> bool {
+    cfg!(unix)
+        && std::env::var_os("STALWART_JMAP_LIST_SENDERS_FILE").as_deref()
+            == Some(LIST_SENDERS_FILE.as_ref())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum RegistryWriteResult {
     Success(Id),
@@ -343,7 +351,14 @@ impl RegistryStore {
         }
 
         // It's pickle time!
-        let out = object.inner.to_pickled_vec();
+        // Bind grants to this exact write, even if a member leaves and
+        // rejoins between submissions. Deletion removes the generation too.
+        let out = match &object.inner {
+            ObjectInner::MailingList(list) if list_senders_enabled() => {
+                registry::pickle::pickle_sender_list(list, rand::random())
+            }
+            _ => object.inner.to_pickled_vec(),
+        };
         if out.len() > MAX_OBJECT_PAYLOAD_SIZE {
             return Ok(RegistryWriteResult::ValidationError {
                 errors: vec![ValidationError::Invalid {
