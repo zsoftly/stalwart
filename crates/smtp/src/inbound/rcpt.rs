@@ -71,6 +71,19 @@ impl<T: SessionStream> Session<T> {
                 .await;
         }
 
+        // Capture the actual RCPT before aliases, rewrites or a sender-provided ORCPT.
+        self.data.explicit_postmaster = self.data.rcpt_oks == 0
+            && to.orcpt.is_none()
+            && self
+                .server
+                .core
+                .smtp
+                .report
+                .analysis
+                .aggregate_postmaster
+                .as_deref()
+                .is_some_and(|target| target.eq_ignore_ascii_case(&to.address));
+
         // Build RCPT
         let address_lcase = to.address.to_lowercase_address(true);
         let rcpt = SessionAddress {
